@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monkey Arms VR</title>
+<style>
+body{margin:0;overflow:hidden;font-family:system-ui,sans-serif}
+#ui{position:fixed;left:16px;bottom:16px;max-width:320px;background:#12351f;color:#fff;padding:16px;border-radius:12px}
+h1{margin:0 0 8px;font-size:22px}
+button{font:inherit;font-weight:700;background:#ffc53d;border:0;border-radius:8px;padding:12px 20px}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+</head>
+<body>
+<div id="ui">
+  <h1>Monkey Arms VR</h1>
+  <p>Push your hands against the ground or walls to move. Swing hard and let go to jump. Right stick turns.</p>
+  <button id="go">Enter VR</button>
+</div>
+<script type="module">
+import * as THREE from 'three';
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x8fd3ff);
+scene.fog = new THREE.Fog(0x8fd3ff, 20, 60);
+const camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.05, 100);
+camera.position.set(0, 1.6, 0);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x446633, 2));
+
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+// The map: every box is something you can push off or climb
+const boxes = [];
+function box(x, y, z, w, h, d, color) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({ color }));
+  m.position.set(x, y, z);
+  scene.add(m);
+  boxes.push(new THREE.Box3().setFromObject(m));
+}
+box(0, -1, 0, 40, 2, 40, 0x4f9d4a);
+for (const [x, z] of [[-4,-5],[5,-7],[-7,3],[6,4],[0,-12],[-10,-10],[11,-2]]) {
+  box(x, 3, z, 1, 6, 1, 0x7a4a26);
+  box(x, 6.5, z, 3, 1, 3, 0x2f7d3b);
+}
+box(2, .4, -3, 2, .8, 2, 0x9a9a9a);
+box(2, 1, -6, 2, 2, 2, 0x8a8a8a);
+box(-2, 1.75, -9, 3, 3.5, 2, 0x7a7a7a);
+for (const [x, z, w, d] of [[0,-20,40,1],[0,20,40,1],[-20,0,1,40],[20,0,1,40]]) box(x, 2, z, w, 4, d, 0x5b4636);
+
+const R = 0.07;
+const hands = [0, 1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(grip);
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(R, 16, 12), new THREE.MeshLambertMaterial({ color: 0x5a3a22 }));
+  scene.add(mesh);
+  const h = { grip, mesh, planted: false, anchor: new THREE.Vector3(), normal: new THREE.Vector3(), prev: new THREE.Vector3(), live: false };
+  grip.addEventListener('connected', () => h.live = true);
+  grip.addEventListener('disconnected', () => { h.live = h.planted = false; });
+  return h;
+});
+
+// If a sphere overlaps a box, return where it should sit and which way is out
+function contact(p, r, prev) {
+  for (const b of boxes) {
+    const c = b.clampPoint(p, new THREE.Vector3());
+    const n = p.clone().sub(c);
+    const dist = n.length();
+    if (dist >= r) continue;
+    if (dist > 1e-6) n.divideScalar(dist);
+    else {
+      let best = Infinity, axis, sign;
+      for (const a of ['x','y','z']) for (const s of [-1, 1]) {
+        const face = s < 0 ? b.min[a] : b.max[a];
+        const cameFrom = (prev[a] - face) * s > 0;
+        const score = cameFrom ? -1 : Math.abs(p[a] - face);
+        if (score < best) { best = score; axis = a; sign = s; }
+      }
+      n.set(0, 0, 0)[axis] = sign;
+      c.copy(p)[axis] = sign < 0 ? b.min[axis] : b.max[axis];
+    }
+    return { point: c.addScaledVector(n, r), normal: n };
+  }
+  return null;
+}
+
+const vel = new THREE.Vector3();
+const history = [];
+let wasPlanted = false, turned = false, last = 0;
+
+function move(dt) {
+  vel.y -= 9.8 * dt;
+  if (!wasPlanted) rig.position.addScaledVector(vel, dt);
+  rig.updateMatrixWorld(true);
+
+  const push = new THREE.Vector3();
+  let count = 0;
+  for (const h of hands) {
+    if (!h.live) continue;
+    const p = h.grip.getWorldPosition(new THREE.Vector3());
+    if (h.planted && (p.clone().sub(h.anchor).dot(h.normal) > 0.015 || p.distanceTo(h.anchor) > 0.6)) h.planted = false;
+    if (!h.planted) {
+      const hit = contact(p, R, h.prev);
+      if (hit) { h.planted = true; h.anchor.copy(hit.point); h.normal.copy(hit.normal); }
+    }
+    if (h.planted) { push.add(h.anchor).sub(p); count++; }
+    h.mesh.position.copy(h.planted ? h.anchor : p);
+    h.prev.copy(h.mesh.position);
+  }
+
+  if (count) {
+    push.divideScalar(count);
+    rig.position.add(push);
+    vel.set(0, 0, 0);
+    history.push(push.clone().divideScalar(dt));
+    if (history.length > 6) history.shift();
+  } else if (wasPlanted) {
+    vel.set(0, 0, 0);
+    for (const v of history) vel.add(v);
+    vel.divideScalar(history.length || 1).multiplyScalar(1.25).clampLength(0, 9);
+    history.length = 0;
+  }
+  wasPlanted = count > 0;
+
+  // Keep head and body out of solid things
+  for (const [drop, r] of [[0, 0.15], [0.5, 0.2]]) {
+    rig.updateMatrixWorld(true);
+    const p = camera.getWorldPosition(new THREE.Vector3());
+    p.y -= drop;
+    const hit = contact(p, r, p.clone().addScaledVector(vel, -dt));
+    if (!hit) continue;
+    rig.position.add(hit.point.sub(p));
+    const into = vel.dot(hit.normal);
+    if (into < 0) {
+      vel.addScaledVector(hit.normal, -into);
+      if (hit.normal.y > 0.5) vel.multiplyScalar(0.85);
+    }
+  }
+}
+
+function snapTurn() {
+  let x = 0;
+  for (const s of renderer.xr.getSession().inputSources)
+    if (s.handedness === 'right' && s.gamepad) x = s.gamepad.axes[2] || 0;
+  if (Math.abs(x) < 0.3) turned = false;
+  if (turned || Math.abs(x) < 0.7) return;
+  turned = true;
+  const angle = -Math.sign(x) * Math.PI / 4;
+  const head = camera.getWorldPosition(new THREE.Vector3());
+  const up = new THREE.Vector3(0, 1, 0);
+  rig.position.sub(head).applyAxisAngle(up, angle).add(head);
+  rig.rotateY(angle);
+  vel.applyAxisAngle(up, angle);
+  history.length = 0;
+  hands.forEach(h => h.planted = false);
+}
+
+renderer.setAnimationLoop(time => {
+  const dt = Math.max(0.001, Math.min((time - last) / 1000, 1 / 30));
+  last = time;
+  if (renderer.xr.isPresenting) { snapTurn(); move(dt); }
+  renderer.render(scene, camera);
+});
+
+const go = document.getElementById('go');
+go.onclick = async () => {
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr', { requiredFeatures: ['local-floor'] });
+    session.addEventListener('end', () => document.getElementById('ui').hidden = false);
+    await renderer.xr.setSession(session);
+    document.getElementById('ui').hidden = true;
+  } catch (e) {
+    go.textContent = 'VR unavailable: open this in your headset browser over https';
+  }
+};
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>

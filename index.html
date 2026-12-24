@@ -10,7 +10,7 @@ body{margin:0;overflow:hidden;font-family:system-ui,sans-serif}
 h1{margin:0 0 8px;font-size:22px}
 button{font:inherit;font-weight:700;background:#ffc53d;border:0;border-radius:8px;padding:12px 20px}
 </style>
-<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
 </head>
 <body>
 <div id="ui">
@@ -20,6 +20,7 @@ button{font:inherit;font-weight:700;background:#ffc53d;border:0;border-radius:8p
 </div>
 <script type="module">
 import * as THREE from 'three';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x8fd3ff);
@@ -61,7 +62,7 @@ const hands = [0, 1].map(i => {
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(R, 16, 12), new THREE.MeshLambertMaterial({ color: 0x5a3a22 }));
   scene.add(mesh);
   const h = { grip, mesh, planted: false, anchor: new THREE.Vector3(), normal: new THREE.Vector3(), prev: new THREE.Vector3(), live: false };
-  grip.addEventListener('connected', () => h.live = true);
+  grip.addEventListener('connected', e => { h.live = true; h.right = e.data.handedness === 'right'; });
   grip.addEventListener('disconnected', () => { h.live = h.planted = false; });
   return h;
 });
@@ -161,10 +162,59 @@ function snapTurn() {
   hands.forEach(h => h.planted = false);
 }
 
+// Mirror, just ahead and to the left of the start
+box(-1.5, 1.5, -2.58, 2.7, 3.2, 0.1, 0xffc53d);
+const mirror = new Reflector(new THREE.PlaneGeometry(2.5, 3), { textureWidth: 1024, textureHeight: 1024 });
+mirror.position.set(-1.5, 1.55, -2.52);
+mirror.camera.layers.enable(3); // lets the mirror see your head
+scene.add(mirror);
+
+// Your monkey body
+const fur = new THREE.MeshLambertMaterial({ color: 0x5a3a22 });
+const skin = new THREE.MeshLambertMaterial({ color: 0xd9a877 });
+const black = new THREE.MeshLambertMaterial({ color: 0x111111 });
+function ball(parent, r, x, y, z, mat, layer = 0) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 12), mat);
+  m.position.set(x, y, z);
+  m.layers.set(layer);
+  parent.add(m);
+  return m;
+}
+const head = new THREE.Group();
+scene.add(head);
+ball(head, 0.16, 0, 0, 0.03, fur, 3);
+ball(head, 0.11, 0, -0.03, -0.08, skin, 3);
+for (const x of [-0.05, 0.05]) ball(head, 0.022, x, 0.02, -0.18, black, 3);
+for (const x of [-0.17, 0.17]) ball(head, 0.06, x, 0.03, 0.03, skin, 3);
+const torso = new THREE.Group();
+scene.add(torso);
+ball(torso, 0.18, 0, 0, 0, fur).scale.set(1, 1.35, 0.8);
+const arms = hands.map(() => {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 1, 8), fur);
+  scene.add(m);
+  return m;
+});
+function pose() {
+  camera.getWorldPosition(head.position);
+  camera.getWorldQuaternion(head.quaternion);
+  const yaw = new THREE.Euler().setFromQuaternion(head.quaternion, 'YXZ').y;
+  torso.rotation.y = yaw;
+  torso.position.set(0, -0.45, 0.12).applyAxisAngle(torso.up, yaw).add(head.position);
+  hands.forEach((h, i) => {
+    arms[i].visible = h.mesh.visible = h.live;
+    const shoulder = new THREE.Vector3(h.right ? 0.17 : -0.17, 0.12, 0).applyAxisAngle(torso.up, yaw).add(torso.position);
+    const arm = h.mesh.position.clone().sub(shoulder);
+    arms[i].scale.y = arm.length();
+    arms[i].position.copy(shoulder).addScaledVector(arm, 0.5);
+    arms[i].quaternion.setFromUnitVectors(torso.up, arm.normalize());
+  });
+}
+
 renderer.setAnimationLoop(time => {
   const dt = Math.max(0.001, Math.min((time - last) / 1000, 1 / 30));
   last = time;
   if (renderer.xr.isPresenting) { snapTurn(); move(dt); }
+  pose();
   renderer.render(scene, camera);
 });
 
